@@ -1,0 +1,21 @@
+[tool.pytest.ini_options]
+# asyncio_mode = "auto": все async def test_* запускаются как asyncio-корутины
+# без явного @pytest.mark.asyncio на каждом тесте — требует pytest-asyncio >= 0.21
+asyncio_mode = "auto"
+# Ищем тесты только в папке tests/
+testpaths = ["tests"]
+# Захватывать предупреждения как ошибки при уровне ERROR и выше
+log_cli_level = "WARNING"
+# Шаблоны имён тестовых файлов и функций
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+[tool.black]
+# Длина строки согласована с flake8 max-line-length = 120 (см. .flake8)
+line-length = 120
+
+[tool.isort]
+# profile = "black" гарантирует совместимость с black-форматированием импортов
+profile = "black"
+line_length = 120

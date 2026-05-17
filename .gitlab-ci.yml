@@ -1,0 +1,331 @@
+# =============================================================================
+# GitLab CI/CD Pipeline для FastAPI/Python проекта
+# =============================================================================
+# Структура стадий:
+#   validate         — параллельный линтинг и проверка типов
+#   preflight        — проверка обязательных переменных среды перед сборкой
+#   build            — сборка Docker-образа через Kaniko
+#   deploy           — деплой на production (ручной)
+#
+# Логика запуска:
+#   Merge Request  → только стадия validate (один раз, без дублей)
+#   Push в main    → стадии preflight + build + deploy
+#   Schedule       → полный пайплайн
+
+workflow:
+  rules:
+    # MR-пайплайн: только линтинг — без build/deploy
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # Пайплайн после мерджа в main: только build + deploy
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    # Плановый запуск (например, ночной аудит): полный пайплайн
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+stages:
+  - validate         # Линтинг, форматирование, типизация — все параллельно
+  - test             # Unit-тесты с покрытием кода
+  - preflight        # Проверка готовности к сборке: переменные среды и другие предусловия
+  - build            # Сборка Docker-образа
+  - deploy           # Деплой на production
+  # - integration-test # Smoke-тесты против живого сервера с автоматическим rollback (только ручной запуск)
+
+variables:
+  DOCKER_DRIVER: overlay2
+  IMAGE_NAME: $CI_REGISTRY_IMAGE
+  IMAGE_TAG: $CI_COMMIT_SHORT_SHA
+  # Путь к кэшу pip внутри job workspace
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  # Отключаем предупреждения pip о версиях — ускоряет вывод
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  # Не тратить время на прогресс-бары
+  PIP_NO_PROGRESS_BAR: "1"
+
+# Глобальные настройки для всех задач
+default:
+  image: python:3.12-slim
+  # Новый push отменяет предыдущий пайплайн — экономит ресурсы runners
+  interruptible: true
+  # Повтор только при системных сбоях (не при ошибках приложения)
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+
+# Кэш pip-зависимостей: ключ по requirements.txt — инвалидируется только при смене зависимостей.
+.python_cache: &python_cache
+  cache:
+    # Ключ по хэшу requirements.txt — кэш инвалидируется только при смене зависимостей,
+    # а не при каждом коммите, как это было с ключом по ветке
+    key:
+      files:
+        - requirements.txt
+      prefix: "$CI_PROJECT_ID-pip-py312"
+    paths:
+      - .cache/pip
+    policy: pull-push
+
+# =============================================================================
+# СТАДИЯ: validate — линтинг и статический анализ (параллельно)
+#
+# Все lint-задачи запускают pip install только нужного инструмента.
+# Запущены параллельно благодаря needs: [] (DAG без предшественника).
+# =============================================================================
+
+# Проверка стиля кода: flake8 + black + isort объединены в один job.
+# Одна установка pip — три проверки. Экономит ~40 сек на запуск раннера.
+lint:style:
+  stage: validate
+  interruptible: true
+  <<: *python_cache
+  # DAG: запускаем сразу, не ждём предыдущих стадий
+  needs: []
+  before_script:
+    - pip install flake8 black isort --quiet
+  script:
+    - flake8 .
+    - black --check .
+    - isort --check-only --diff .
+  # Линтинг не блокирует пайплайн — фиксируем нарушения, но не останавливаем доставку
+  allow_failure: true
+  rules:
+    # Запускаем только в MR и по расписанию — не нужен при push в main
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# Статический анализ типов через mypy
+# allow_failure: true — не блокируем пайплайн пока идёт постепенное внедрение типизации
+lint:mypy:
+  stage: validate
+  interruptible: true
+  <<: *python_cache
+  needs: []
+  before_script:
+    - pip install mypy --quiet
+  script:
+    - mypy app/ core/ models/ schemas/ --ignore-missing-imports
+  allow_failure: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# =============================================================================
+# СТАДИЯ: test — unit-тесты с покрытием кода
+#
+# Запускается в MR и по расписанию. Не требует Docker или БД:
+# все внешние зависимости мокируются в тестах через unittest.mock.
+# Отчёт покрытия сохраняется как артефакт.
+# =============================================================================
+
+test:unit:
+  stage: test
+  interruptible: true
+  <<: *python_cache
+  # Тесты запускаются после линтинга — нет смысла тестировать код с синтаксическими ошибками
+  needs:
+    - lint:style
+  before_script:
+    # Устанавливаем зависимости из requirements.txt — гарантирует соответствие
+    # тестового окружения тому, что используется в production и линтинге.
+    # SECRET_KEY задаётся здесь, т.к. core/dependencies.py требует её при импорте.
+    - pip install -r requirements.txt --quiet
+    - export SECRET_KEY=ci-test-secret-key-not-used-in-prod
+    - export DB_URL=postgresql+asyncpg://user:pass@localhost/testdb
+  script:
+    - pytest tests/ --cov=services --cov=repositories --cov=routers
+        --cov-report=term-missing --cov-report=xml:coverage.xml
+        -v --tb=short
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    paths:
+      - coverage.xml
+    expire_in: 7 days
+  allow_failure: false
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# =============================================================================
+# СТАДИЯ: preflight — проверка обязательных переменных среды
+#
+# Выполняется перед сборкой образа только на main и по расписанию.
+# Запускает scripts/check_env.sh — выход с кодом 1 если хотя бы одна
+# обязательная переменная не задана. Это блокирует стадию build.
+# Список переменных поддерживается в scripts/check_env.sh — один источник правды.
+# =============================================================================
+
+preflight:check-env:
+  stage: preflight
+  interruptible: false
+  # Используем alpine — минимальный образ, sh доступен без дополнительных установок
+  image: alpine:3.19
+  # Preflight не зависит от предыдущих стадий: на main validate/test не запускаются
+  needs: []
+  script:
+    - sh scripts/check_env.sh
+  # allow_failure: false — сборка должна упасть если переменные не заданы
+  allow_failure: false
+  rules:
+    # Проверяем только при push в main и по расписанию (перед реальной сборкой)
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# =============================================================================
+# СТАДИЯ: build — сборка Docker-образа через Kaniko
+# =============================================================================
+
+build:docker:
+  stage: build
+  interruptible: false
+  # Фиксируем версию образа Kaniko — мутабельный тег :debug нарушает воспроизводимость сборок
+  image: gcr.io/kaniko-project/executor:v1.23.2-debug
+  # Build зависит от preflight: сборка не запустится если переменные среды не заданы.
+  needs:
+    - preflight:check-env
+  script:
+    - mkdir -p /kaniko/.docker
+    # Используем printf вместо echo с base64 — безопаснее, нет переносов строк
+    - >
+      printf '{"auths":{"%s":{"username":"%s","password":"%s"}}}\n'
+      "$CI_REGISTRY" "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD"
+      > /kaniko/.docker/config.json
+    - >
+      /kaniko/executor
+      --context "${CI_PROJECT_DIR}"
+      --dockerfile "${CI_PROJECT_DIR}/Dockerfile"
+      --destination "${IMAGE_NAME}:${IMAGE_TAG}"
+      --destination "${IMAGE_NAME}:latest"
+      --cache=true
+      --cache-ttl=72h
+      --cache-repo="${IMAGE_NAME}/cache"
+      --snapshot-mode=redo
+      --compressed-caching=false
+  rules:
+    # Build запускается только при push в main (и по расписанию для актуальности образа)
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+# =============================================================================
+# СТАДИЯ: deploy — деплой на production (ручной запуск)
+# =============================================================================
+
+deploy:production:
+  stage: deploy
+  interruptible: false
+  image: alpine:3.19
+  # DAG: deploy стартует только после успешной сборки образа
+  needs:
+    - build:docker
+  before_script:
+    - apk add --no-cache openssh-client curl
+    # Проверяем наличие всех обязательных CI-переменных перед началом деплоя
+    - |
+      for VAR in SSH_PRIVATE_KEY DEPLOY_HOST DEPLOY_USER; do
+        eval "VAL=\$$VAR"
+        if [ -z "$VAL" ]; then
+          echo "ERROR: Required CI variable '$VAR' is not set or empty." >&2
+          exit 1
+        fi
+      done
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    - printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+    - DEPLOY_HOST="$(printf '%s' "$DEPLOY_HOST" | tr -d '[:space:]')"
+    - ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+  script:
+    # Копируем файлы конфигурации деплоя на сервер.
+    - scp -i ~/.ssh/id_rsa docker-compose.yml "$DEPLOY_USER@$DEPLOY_HOST:/opt/app/docker-compose.yml"
+    - |
+      ssh -i ~/.ssh/id_rsa "$DEPLOY_USER@$DEPLOY_HOST" "
+        mkdir -p /opt/app/nginx/conf.d \
+                 /opt/app/certbot/www
+      "
+    - scp -i ~/.ssh/id_rsa nginx/conf.d/default.conf "$DEPLOY_USER@$DEPLOY_HOST:/opt/app/nginx/conf.d/default.conf"
+
+    # Сохраняем образ до деплоя — он нужен для rollback при провале health check.
+    # Скрипт передаётся через stdin (printf | ssh bash -ls), а не как аргумент bash -lc.
+    # Причина: SSH конкатенирует аргументы с пробелами; если строка начинается с переноса,
+    # опция -c получает пустой аргумент и выдаёт 'bash: -c: option requires an argument'.
+    # Одинарные кавычки в GET_IMG_SCRIPT — локальные переменные не нужны, $(…) должен
+    # выполниться на удалённом сервере.
+    - |
+      GET_IMG_SCRIPT='docker inspect --format="{{.Config.Image}}" \
+        $(docker compose -f /opt/app/docker-compose.yml ps -q app 2>/dev/null) \
+        2>/dev/null || echo none'
+      PREVIOUS_IMAGE=$(printf '%s\n' "$GET_IMG_SCRIPT" \
+        | ssh -i ~/.ssh/id_rsa "$DEPLOY_USER@$DEPLOY_HOST" bash -ls 2>/dev/null \
+        || echo "none")
+      echo "Предыдущий образ: $PREVIOUS_IMAGE"
+      printf '%s' "$PREVIOUS_IMAGE" > rollback_image.txt
+
+    # Деплой с автоматическим rollback при неудаче health check контейнера.
+    # CI-переменные (IMAGE_NAME, CI_REGISTRY_* и т.д.) разворачиваются здесь, на runner'е,
+    # до передачи скрипта на сервер — что корректно и безопасно.
+    # ROLLBACK_TARGET тоже задаётся здесь и вставляется в тело скрипта литерально.
+    - |
+      ROLLBACK_TARGET=$(cat rollback_image.txt)
+      DEPLOY_SCRIPT="set -euo pipefail
+
+        export DOCKER_IMAGE='${IMAGE_NAME}:${IMAGE_TAG}'
+        export ML_API_URL='${ML_API_URL}'
+        export ALLOWED_ORIGINS='${ALLOWED_ORIGINS}'
+
+        # Авторизация в GitLab Container Registry
+        docker login -u '${CI_REGISTRY_USER}' -p '${CI_REGISTRY_PASSWORD}' '${CI_REGISTRY}'
+
+        cd /opt/app
+
+        docker compose pull
+
+        # Запуск с ожиданием health check (120 сек таймаут)
+        docker compose up -d --wait --wait-timeout 120 || {
+          docker compose logs app
+          echo 'ERROR: Новый контейнер не прошёл health check. Откатываемся...'
+          if [ '${ROLLBACK_TARGET}' != 'none' ] && [ -n '${ROLLBACK_TARGET}' ]; then
+            export DOCKER_IMAGE='${ROLLBACK_TARGET}'
+            docker compose up -d --wait --wait-timeout 60
+            echo 'Rollback завершён успешно.'
+          else
+            echo 'WARN: Образ для отката неизвестен — rollback при health check пропущен.'
+          fi
+          exit 1
+        }
+
+        echo 'Деплой успешно завершён.'"
+      printf '%s\n' "$DEPLOY_SCRIPT" | ssh -i ~/.ssh/id_rsa "$DEPLOY_USER@$DEPLOY_HOST" bash -ls
+
+    # Внешняя верификация: проверяем доступность сервиса после деплоя.
+    # Используем /ping — лёгкий эндпоинт без обращения к БД, идентичный
+    # Docker healthcheck внутри контейнера (docker-compose.yml).
+    - |
+      echo "Проверяем доступность сервиса..."
+      for i in $(seq 1 10); do
+        if curl -sf --max-time 5 "http://$DEPLOY_HOST:8000/ping" > /dev/null; then
+          echo "Health check пройден. Деплой подтверждён."
+          break
+        fi
+        echo "Попытка $i/10 — сервис ещё не доступен..."
+        sleep 5
+        if [ "$i" -eq 10 ]; then
+          echo "ERROR: Сервис не отвечает после деплоя!"
+          exit 1
+        fi
+      done
+  artifacts:
+    # rollback_image.txt — для ручного анализа при необходимости отката
+    paths:
+      - rollback_image.txt
+    expire_in: 1 hour
+  environment:
+    name: production
+    url: http://$DEPLOY_HOST:8000
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      allow_failure: false
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      allow_failure: false
+

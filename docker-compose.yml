@@ -1,0 +1,179 @@
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: nginx_proxy
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./certbot/www:/var/www/certbot:ro
+      - letsencrypt:/etc/letsencrypt:ro
+    networks:
+      - default
+      - web
+    depends_on:
+      app:
+        condition: service_healthy
+
+  certbot:
+    image: certbot/certbot
+    container_name: certbot
+    profiles: ["certbot"]
+    volumes:
+      - ./certbot/www:/var/www/certbot
+      - letsencrypt:/etc/letsencrypt
+
+  app:
+    image: ${DOCKER_IMAGE:-my-fastapi-app:latest}
+    container_name: fastapi_app
+    restart: always
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - ENVIRONMENT=production
+      - ML_API_URL=${ML_API_URL:-http://localhost:8001}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS}
+      # DB_HOST должен совпадать с именем postgres-сервиса в compose — не localhost
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=${DB_USER:-prodchanin}
+      - DB_NAME=${DB_NAME:-proddb}
+      - DB_PASSWORD=${DB_PASSWORD}
+      # Количество Gunicorn-воркеров: 2*CPU+1 для IO-bound. По умолчанию 4.
+      # При изменении WORKERS необходимо пропорционально снизить DB_POOL_SIZE:
+      # WORKERS * DB_POOL_SIZE (+ DB_MAX_OVERFLOW) <= postgres max_connections (100).
+      - WORKERS=${WORKERS:-4}
+      # Размер пула соединений на один воркер. 4 воркера * (5+10) = 60 соединений.
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-5}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-10}
+      - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-30}
+      # Redis URL для кэша аналитики (graceful degradation при отсутствии).
+      - REDIS_URL=redis://redis:6379/0
+      # TTL кэша аналитики в секундах (default 30)
+      - ANALYTICS_CACHE_TTL_SECONDS=${ANALYTICS_CACHE_TTL_SECONDS:-30}
+      # TTL кэша пользователей в секундах (default 60)
+      - USER_CACHE_TTL_SECONDS=${USER_CACHE_TTL_SECONDS:-60}
+      # Telegram-переменные API нужны только если роутер /collector/telegram используется вручную
+      - TELEGRAM_API_ID=${TELEGRAM_API_ID}
+      - TELEGRAM_API_HASH=${TELEGRAM_API_HASH}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_SESSION_STRING=${TELEGRAM_SESSION_STRING:-}
+    depends_on:
+      # condition: service_healthy — app стартует только после успешного pg_isready
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Явный healthcheck на /ping — лёгкий эндпоинт без обращения к БД.
+    # start_period: 30s — достаточно для завершения миграций и старта gunicorn.
+    # Максимальное время до UNHEALTHY: start_period + retries * interval = 30 + 6*10 = 90s.
+    # CI --wait-timeout должен превышать это значение (задан 120s в .gitlab-ci.yml).
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  # Отдельный контейнер для планировщика сбора данных.
+  # Использует тот же образ, что и app, но запускает worker/main.py вместо gunicorn.
+  # Изоляция гарантирует, что тяжёлые операции (Telegram MTProto, веб-парсинг)
+  # не блокируют event loop API-сервера.
+  worker:
+    image: ${DOCKER_IMAGE:-my-fastapi-app:latest}
+    container_name: collector_worker
+    restart: always
+    command: ["sh", "scripts/start_worker.sh"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - ENVIRONMENT=production
+      - ML_API_URL=${ML_API_URL:-http://localhost:8001}
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=${DB_USER:-prodchanin}
+      - DB_NAME=${DB_NAME:-proddb}
+      - DB_PASSWORD=${DB_PASSWORD}
+      # Telegram-коллектор: обязательные переменные для сбора из Telegram-каналов
+      - TELEGRAM_API_ID=${TELEGRAM_API_ID}
+      - TELEGRAM_API_HASH=${TELEGRAM_API_HASH}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      # Опциональная альтернатива bot-токену — user-сессия в виде base64-строки
+      - TELEGRAM_SESSION_STRING=${TELEGRAM_SESSION_STRING:-}
+      # Интервал запуска пайплайна в минутах (по умолчанию 1)
+      - PIPELINE_INTERVAL_MINUTES=${PIPELINE_INTERVAL_MINUTES:-1}
+    depends_on:
+      # Worker стартует только после того, как API прошёл healthcheck —
+      # это гарантирует что миграции БД уже выполнены.
+      app:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    # Worker не имеет HTTP-эндпоинтов.
+    # Healthcheck проверяет, что PID 1 (Python-процесс) жив — kill -0 не посылает сигнала,
+    # только проверяет существование процесса. pgrep отсутствует в python:3.12-slim.
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  postgres:
+    container_name: prod_db
+    image: pgvector/pgvector:pg16
+    environment:
+      - POSTGRES_DB=${DB_NAME:-proddb}
+      - POSTGRES_USER=${DB_USER:-prodchanin}
+      # DB_PASSWORD используется также в core/database.py — используем одно имя переменной
+      - POSTGRES_PASSWORD=${DB_PASSWORD:?DB_PASSWORD must be set}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # Слушаем только на localhost — порт недоступен снаружи хоста
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      # Используем дефолтные значения, совпадающие с environment-секцией выше,
+      # чтобы healthcheck работал даже если DB_USER/DB_NAME не заданы на хосте
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-prodchanin} -d ${DB_NAME:-proddb}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # Redis: кэш аналитических запросов (TTL 30 сек) и сессий пользователей.
+  # При недоступности Redis приложение работает без кэша (graceful degradation).
+  # maxmemory-policy allkeys-lru: автоматическое вытеснение старых ключей при достижении лимита.
+  redis:
+    container_name: redis_cache
+    image: redis:7-alpine
+    restart: always
+    command: >
+      redis-server
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+      --save ""
+      --appendonly no
+    ports:
+      # Слушаем только на localhost — Redis не должен быть доступен снаружи
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  pgdata:
+  letsencrypt:
+
+networks:
+  web:
+    external: true
